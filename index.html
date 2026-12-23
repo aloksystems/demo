@@ -236,7 +236,7 @@ nav.main{position:absolute;top:calc(36 * var(--u));left:calc(64 * var(--u));righ
     <div class="word">ALTITUDE</div>
     <div class="dot"></div>
     <div class="lab" id="railLab"></div>
-    <div class="stat" id="stat">245 mÂ²<small>INTERIOR</small></div>
+    <div class="stat" id="stat">245 m²<small>INTERIOR</small></div>
   </div>
 
   <div class="counter ld" id="counter">
@@ -330,7 +330,7 @@ const TAGS = [
   ['FIRESIDE BAR', 2, .14, .62, 3.72, 4.32],
   ['CONCIERGE', 2, .50, .62, 3.86, 4.32],
   ["RESIDENTS' LOUNGE", 2, .85, .70, 4.0, 4.32],
-  ['32 Â· RESIDENCE', 3, .55, .42, 5.8, 6.45],
+  ['32 · RESIDENCE', 3, .55, .42, 5.8, 6.45],
   ['PANORAMIC RESIDENCE', 4, .55, .40, 7.52, 8.0],
   ['INFINITY POOL', 5, .38, .80, 8.72, 9.02],
   ['PRIVATE DINING', 5, .84, .62, 8.8, 9.02]
@@ -364,7 +364,8 @@ function sizeStage() {
   lastBmp = null;
 }
 sizeStage();
-addEventListener('resize', sizeStage);
+addEventListener('resize', () => { sizeStage(); readTarget(); });
+document.fonts.ready.then(sizeStage);
 
 STILLS.forEach((f, k) => {
   layers[k].img.src = 'https://images.higgs.ai/?default=1&output=webp&url=' + encodeURIComponent(CDN + f) + '&w=2400&q=85';
@@ -443,7 +444,7 @@ let flightOn = false, lastKey = '', lastCw = 0, lastCh = 0;
 const LRU_MAX = () => small() ? 40 : 70;
 const lru = new Map();
 let decoding = 0, decodeQ = [];
-let curClip = -1, curFrame = -1;
+let curClip = -1;
 
 function lruGet(c, i) {
   const k = c + ':' + i, b = lru.get(k);
@@ -457,6 +458,7 @@ function lruPut(c, i, b) {
   while (lru.size > LRU_MAX()) {
     const [ok, ob] = lru.entries().next().value;
     lru.delete(ok);
+    if (ob === lastBmp) lastBmp = null;
     ob.close && ob.close();
   }
 }
@@ -501,34 +503,50 @@ function clipAt(t) {
   }
   return null;
 }
-function updateFlight(t) {
+function flightPosition(t) {
+  const active = clipAt(t);
+  if (active) return active;
+  let c = -1;
+  for (let i = 0; i < SPANS.length; i++) {
+    if (t >= SPANS[i][1]) c = i;
+  }
+  return { c: Math.max(0, c), p: c < 0 ? 0 : 1 };
+}
+function requestRange(c, from, to) {
+  const lo = Math.min(from, to), hi = Math.max(from, to);
+  for (let i = lo; i <= hi; i++) requestFrame(c, i);
+}
+function updateFlight(t, scrollTarget) {
   const op = t < 9.0 ? 1 : clamp(1 - (t - 9.0) / 0.3);
   flightOn = op > 0 && t >= SPANS[0][0];
   flight.style.opacity = flightOn ? op : 0;
   if (!flightOn) return;
-  let c = 0, p = 1;
-  const act = clipAt(t);
-  if (act) { c = act.c; p = act.p; }
-  else {
-    for (let i = 0; i < SPANS.length; i++) if (t >= SPANS[i][1]) c = i;
-  }
+  const pos = flightPosition(t);
+  const c = pos.c;
   const cl = clips[c];
   const n = cl.n || 106;
-  const f = Math.round(p * (n - 1));
-  const tgt = clipAt(t);
-  if (tgt) {
-    const tc = clips[tgt.c], tn = tc.n || 106;
-    const tf = Math.round(tgt.p * (tn - 1));
-    const lo = Math.min(f, tf), hi = Math.max(f, tf);
-    for (let i = lo; i <= hi; i++) requestFrame(c, i);
-    for (let i = hi + 1; i <= Math.min(hi + 12, tn - 1); i++) requestFrame(c, i);
-    if (tgt.c !== curClip) {
-      const nc = clips[tgt.c], nn = nc.n || 106;
-      for (let i = 0; i < 8; i++) requestFrame(tgt.c, i);
-      for (let i = nn - 8; i < nn; i++) requestFrame(tgt.c, i);
+  const f = Math.round(pos.p * (n - 1));
+  const wanted = flightPosition(scrollTarget);
+  const targetClip = clips[wanted.c];
+  const targetN = targetClip.n || 106;
+  const targetFrame = Math.round(wanted.p * (targetN - 1));
+  const direction = scrollTarget >= t ? 1 : -1;
+  requestFrame(c, f);
+  if (wanted.c === c) {
+    requestRange(c, f, targetFrame);
+    for (let d = 1; d <= 12; d++) {
+      const i = targetFrame + d * direction;
+      if (i >= 0 && i < targetN) requestFrame(c, i);
     }
+  } else {
+    requestRange(wanted.c, targetFrame, targetFrame + direction * 12);
   }
-  curClip = c; curFrame = f;
+  if (wanted.c !== curClip) {
+    const edgeClip = clips[wanted.c], edgeN = edgeClip.n || 106;
+    const start = direction > 0 ? 0 : Math.max(0, edgeN - 8);
+    for (let i = start; i < start + 8 && i < edgeN; i++) requestFrame(wanted.c, i);
+  }
+  curClip = c;
   if (drawFrame(c, f)) return;
   for (let d = 1; d <= 5; d++) {
     if (drawFrame(c, f - d) || drawFrame(c, f + d)) return;
@@ -564,15 +582,17 @@ self.onmessage = async e => {
   const id = d.id;
   try {
     const res = await fetch(d.url, { mode: 'cors' });
+    if (!res.ok) throw new Error('Clip request failed: ' + res.status);
     const buf = await res.arrayBuffer();
+    buf.fileStart = 0;
     const file = MP4Box.createFile();
     let dec = null, pending = 0, seq = 0, ended = false;
     const samples = [];
     let flushed = false;
-    const finish = () => {
+    const finish = error => {
       if (ended) return;
       ended = true;
-      self.postMessage({ type: 'done', id, n: seq });
+      self.postMessage({ type: 'done', id, n: seq, error: error ? String(error.message || error) : '' });
     };
     const pump = () => {
       if (!dec || ended) return;
@@ -596,18 +616,18 @@ self.onmessage = async e => {
       createImageBitmap(frame).then(bmp => {
         frame.close();
         self.postMessage({ type: 'frame', id, idx, bmp }, [bmp]);
-      }, () => { frame.close(); });
+      }, err => { frame.close(); finish(err); });
       pump();
     };
     file.onReady = info => {
       const track = info.videoTracks[0];
-      if (!track) { finish(); return; }
+      if (!track) { finish(new Error('Clip has no video track')); return; }
       const trak = file.getTrackById(track.id);
       const stsd = trak.mdia.minf.stbl.stsd.entries[0];
       const ds = new DataStream(undefined, 0, DataStream.BIG_ENDIAN);
       stsd.avcC.write(ds);
       const desc = new Uint8Array(ds.buffer, 8);
-      dec = new VideoDecoder({ output: onFrame, error: () => finish() });
+      dec = new VideoDecoder({ output: onFrame, error: finish });
       dec.addEventListener('dequeue', pump);
       dec.configure({ codec: track.codec, codedWidth: track.video.width, codedHeight: track.video.height, description: desc });
       file.setExtractionOptions(track.id, null, { nbSamples: 100000 });
@@ -617,13 +637,13 @@ self.onmessage = async e => {
       for (const s of list) samples.push(s);
       pump();
     };
-    file.onError = () => finish();
+    file.onError = finish;
     file.appendBuffer(buf);
     file.flush();
     flushed = true;
     pump();
   } catch (err) {
-    self.postMessage({ type: 'done', id, n: 0 });
+    self.postMessage({ type: 'done', id, n: 0, error: String(err && err.message || err) });
   }
 };
 `;
@@ -669,13 +689,14 @@ function onDecMsg(e) {
   } else if (d.type === 'encoded') {
     encBusy[d.w] = false;
     const cl = clips[d.id];
-    if (d.idx === cl.frames.length) cl.frames.push(d.blob);
+    cl.frames[d.idx] = d.blob;
     while (cl.avail < cl.frames.length && cl.frames[cl.avail]) cl.avail++;
     pumpEnc();
   } else if (d.type === 'done') {
     const cl = clips[d.id];
     cl.n = d.n || cl.n || 106;
     cl.done = true;
+    if (d.error) console.error('Flight clip ' + d.id + ' failed: ' + d.error);
     decBusy[decBusy.indexOf(true)] = false;
     pumpClips();
   }
@@ -697,7 +718,7 @@ function pumpClips() {
 if (!RM) pumpClips();
 
 /* ---------- render ---------- */
-let cur = 0, target = 0, lastT = -1;
+let cur = 0, target = 0;
 const T_END = 10;
 
 function layerAt(k, t) {
@@ -730,21 +751,23 @@ function layerAt(k, t) {
 }
 
 /* subtle 3D tilt + parallax on the stills, driven by scroll velocity */
-let vel = 0, prevT = 0, tiltX = 0, tiltY = 0, lastNow = 0;
+let vel = 0, prevT = 0, tiltX = 0, tiltY = 0;
 function applyTilt(dt) {
   const k = 1 - Math.exp(-dt * 6);
-  tiltX += (clamp(vel * 1.6, -1, 1) - tiltX) * k;
-  tiltY += (clamp((target - cur) * 0.6, -1, 1) - tiltY) * k;
-  const rx = -tiltX * 2.2, ry = tiltY * 1.4;
+  tiltX += (clamp(vel / 10, -1, 1) - tiltX) * k;
+  tiltY += (clamp((target - cur) / 2, -1, 1) - tiltY) * k;
+  const rx = -tiltX * 2.6, ry = tiltY * 1.8;
   for (let k2 = 0; k2 < 7; k2++) {
     const L = layers[k2];
     if (L.op <= .001) continue;
-    const depth = k2 === 0 || k2 === 6 ? 1 : 1.6;
-    const s = L.sc * 1.04;
-    L.el.style.transform = `perspective(1400px) translate(${L.px * W}px,${L.py * H}px) rotateX(${(rx * depth).toFixed(3)}deg) rotateY(${(ry * depth).toFixed(3)}deg) scale(${s})`;
+    const depth = k2 === 0 || k2 === 6 ? 1 : 1.45;
+    L.tx = L.px - tiltY * .006 * depth;
+    L.ty = L.py + tiltX * .008 * depth;
+    L.ts = L.sc * 1.045;
+    L.el.style.transform = `perspective(1400px) translate(${L.tx * W}px,${L.ty * H}px) rotateX(${(rx * depth).toFixed(3)}deg) rotateY(${(ry * depth).toFixed(3)}deg) scale(${L.ts})`;
   }
   if (flightOn) {
-    flight.style.transform = `perspective(1400px) rotateX(${(rx * 1.2).toFixed(3)}deg) rotateY(${(ry * 1.2).toFixed(3)}deg) scale(1.04)`;
+    flight.style.transform = `perspective(1400px) rotateX(${(rx * 1.2).toFixed(3)}deg) rotateY(${(ry * 1.2).toFixed(3)}deg) scale(1.045)`;
   } else {
     flight.style.transform = '';
   }
@@ -753,6 +776,7 @@ function applyTilt(dt) {
       const L = layers[k2];
       if (L.op <= .001) continue;
       L.el.style.transform = `translate(${L.px * W}px,${L.py * H}px) scale(${L.sc})`;
+      L.tx = L.px; L.ty = L.py; L.ts = L.sc;
     }
     flight.style.transform = '';
   }
@@ -767,7 +791,7 @@ function levelAt(t) {
   return Math.min(48, 32 + Math.floor((t - 6.45) / 1.05 * 16));
 }
 
-function render(t) {
+function render(t, dt) {
   const now = performance.now();
   /* layers */
   for (let k = 0; k < 7; k++) {
@@ -776,13 +800,10 @@ function render(t) {
     L.el.style.opacity = v.op;
     L.el.style.visibility = v.op <= .001 ? 'hidden' : 'visible';
   }
-  const nowMs = now;
-  const dt = Math.min(0.05, Math.max(0.001, (nowMs - lastNow) / 1000));
-  lastNow = nowMs;
-  vel += ((t - prevT) / dt - vel) * 0.25;
+  vel += ((t - prevT) / dt - vel) * (1 - Math.exp(-dt * 8));
   prevT = t;
   applyTilt(dt);
-  updateFlight(t);
+  updateFlight(t, target);
   progressEl.style.transform = `scaleX(${clamp(t / T_END)})`;
   stage.classList.toggle('dim', t > 1.2 && t < 9.25);
 
@@ -818,7 +839,7 @@ function render(t) {
   /* info */
   const infoShow = t >= 1.7 && t < 9.25;
   info.classList.toggle('show', infoShow);
-  infoT.textContent = t < 5.5 ? '24/7 SKI VALET' : '245 mÂ² Â· 3 BEDROOMS';
+  infoT.textContent = t < 5.5 ? '24/7 SKI VALET' : '245 m² · 3 BEDROOMS';
 
   /* dashes */
   dashes.classList.toggle('show', t >= 1.7 && t < 5.55);
@@ -855,7 +876,7 @@ function render(t) {
     const mins = Math.round(f * 270);
     const hh = 16 + Math.floor(mins / 60), mm = mins % 60;
     const phase = t < 7.0 ? 'GOLDEN HOUR' : t < 8.2 ? 'SUNSET' : 'DINING';
-    nowEl.textContent = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')} Â· ${phase}`;
+    nowEl.textContent = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')} · ${phase}`;
   }
 
   /* tags */
@@ -869,7 +890,7 @@ function render(t) {
         sc = 1; px = 0; py = 0;
       } else {
         x0 = (W - iw) / 2 + tg.u * iw; y0 = (H - ih) / 2 + tg.v * ih;
-        sc = L.sc; px = L.px; py = L.py;
+        sc = L.ts || L.sc; px = L.tx === undefined ? L.px : L.tx; py = L.ty === undefined ? L.py : L.ty;
       }
       let x = W / 2 + (x0 - W / 2) * sc + px * W;
       const y = H / 2 + (y0 - H / 2) * sc + py * H;
@@ -889,9 +910,10 @@ function render(t) {
   if (L6.op > .001) {
     const x0 = (W - iw) / 2 + .7715 * iw;
     const yA = (H - ih) / 2 + .17 * ih, yB = (H - ih) / 2 + .875 * ih;
-    const x = W / 2 + (x0 - W / 2) * L6.sc + L6.px * W;
-    const top = H / 2 + (yA - H / 2) * L6.sc + L6.py * H;
-    const bot = H / 2 + (yB - H / 2) * L6.sc + L6.py * H;
+    const sc = L6.ts || L6.sc, px = L6.tx === undefined ? L6.px : L6.tx, py = L6.ty === undefined ? L6.py : L6.ty;
+    const x = W / 2 + (x0 - W / 2) * sc + px * W;
+    const top = H / 2 + (yA - H / 2) * sc + py * H;
+    const bot = H / 2 + (yB - H / 2) * sc + py * H;
     trace.style.left = x + 'px';
     trace.style.top = top + 'px';
     trace.style.height = Math.max(0, bot - top) + 'px';
@@ -911,14 +933,17 @@ function readTarget() {
 addEventListener('scroll', readTarget, { passive: true });
 readTarget();
 cur = target;
-if (RM) { render(cur); }
+if (RM) { render(cur, 1 / 60); }
 function tick() {
+  const now = performance.now();
+  const dt = tick.last ? Math.min(0.05, Math.max(0.001, (now - tick.last) / 1000)) : 1 / 60;
+  tick.last = now;
   if (RM) { cur = target; }
   else {
-    cur += (target - cur) * 0.085;
+    cur += (target - cur) * (1 - Math.exp(-5.3 * dt));
     if (Math.abs(target - cur) < 0.0005) cur = target;
   }
-  render(cur);
+  render(cur, dt);
   requestAnimationFrame(tick);
 }
 requestAnimationFrame(tick);
